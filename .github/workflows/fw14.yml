@@ -1,0 +1,117 @@
+name: fw14-test-build
+
+# The upstream build steps on the fw-14.23 branch, with the files kept as an artifact only.
+on:
+  push:
+    branches: [ci-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ps5:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Stamp the build version
+        # Each run is its own release, so each run needs a version no console has seen. The version
+        # is 1.<run>.0: the committed base stays 1.0.4 and every run is strictly greater, so the
+        # in-app updater (which only installs a strictly greater version) always accepts it. The PS5
+        # content version gets its own half (packager requires NN.NNN.NNN). The stamp lives in the
+        # build workspace only, so no build number is ever committed.
+        run: |
+          run=73
+          python3 - "$run" <<'PY'
+          import json, pathlib, re, sys
+          run = int(sys.argv[1])
+          # The updater compares component-wise (Number per part) and only installs a strictly
+          # greater version, so 1.9.0 < 1.10.0 needs no zero padding.
+          p = pathlib.Path("app/version.js")
+          p.write_text(re.sub(r'var VERSION = "[^"]*"',
+                              f'var VERSION = "1.{run}.0"', p.read_text()), encoding="utf-8")
+          # The packager requires NN.NNN.NNN (three zero-padded digits per part).
+          p = pathlib.Path("app/app.json")
+          c = json.loads(p.read_text(encoding="utf-8"))
+          c["version"] = f"01.{run:03d}.000"
+          p.write_text(json.dumps(c, indent=2) + "\n", encoding="utf-8")
+          PY
+          # app.log names the build that wrote it: a draft rebuilt with the same version is otherwise
+          # indistinguishable from the one before it. A local build keeps the committed "dev".
+          printf 'var BUILD = { commit: "%s", built: "%s" };\n\nexport { BUILD };\n' \
+            "$(git rev-parse --short=7 HEAD~1)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > app/build.js
+          cat app/build.js
+          cp -a app "$RUNNER_TEMP/app"
+          echo "APP_DIR=$RUNNER_TEMP/app" >> "$GITHUB_ENV"
+          grep 'var VERSION' app/version.js
+          grep '"version"' "$RUNNER_TEMP/app/app.json"
+
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-18 llvm-18 llvm-18-dev cmake ninja-build nodejs npm python3-venv \
+            zlib1g-dev build-essential pkg-config unzip zip curl zstd exfatprogs exfat-fuse \
+            nasm
+          # The build wants unversioned clang and llvm-config in --llvm.
+          for tool in clang clang++ llvm-config; do
+            sudo ln -sf "/usr/bin/$tool-18" "/usr/local/bin/$tool"
+          done
+          clang --version | head -1
+          llvm-config --version
+          nasm --version
+
+      - name: Install the Python dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check -r ps5-react/requirements.txt
+          # The build spawns python3 for its own tools, so the venv goes on PATH.
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Check the exfat packaging
+        run: |
+          mkdir -p "$RUNNER_TEMP/check/payload"
+          printf 'eboot' > "$RUNNER_TEMP/check/payload/eboot.bin"
+          # Big enough that the image gets the same geometry as the real one.
+          head -c 24000000 /dev/urandom > "$RUNNER_TEMP/check/payload/data.bin"
+          sudo bash packaging/make-exfat.sh "$RUNNER_TEMP/check/payload" \
+            "$RUNNER_TEMP/check/check.exfat" CHECK
+
+      - name: Cache the downloaded sources
+        uses: actions/cache@v4
+        with:
+          path: ps5-react/.deps
+          key: deps-${{ hashFiles('ps5-react/dependencies.lock.json') }}
+
+      - name: Build
+        working-directory: ps5-react
+        run: python3 tools/build_ps5.py --app-dir "$APP_DIR" --llvm /usr/bin
+
+      - name: Package
+        run: |
+          sudo bash packaging/make-exfat.sh ps5-react/dist/PPSA99059 PadrinoStore.exfat PADRINO
+          # The in-app updater fetches one name, for an image install: the image
+          # alone at the root of update.zip.
+          zip -q -X -j update.zip PadrinoStore.exfat
+          # update-app.zip: the full app folder, for a folder install (data/homebrew/PPSA99059).
+          # The updater extracts it over the install dir with backup + rollback.
+          (cd ps5-react/dist && zip -q -X -r "$GITHUB_WORKSPACE/update-app.zip" PPSA99059)
+          unzip -l update.zip
+          unzip -l update-app.zip | head -20
+          ls -l PadrinoStore.exfat update.zip update-app.zip ps5-react/dist/
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Padrino Store
+          path: |
+            PadrinoStore.exfat
+            update.zip
+            update-app.zip
+            ps5-react/dist/PPSA99059.receipt.json
+          if-no-files-found: error
+
